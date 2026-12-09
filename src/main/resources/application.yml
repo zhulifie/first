@@ -1,0 +1,37 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: async-excel-export
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://127.0.0.1:3306/excel_export?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    username: root
+    password: root
+  jackson:
+    time-zone: Asia/Shanghai
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    banner: false
+    db-config:
+      id-type: auto
+
+# 导出任务状态在内存中，不使用这组配置以外的任务表。
+export:
+  # 生成的 xlsx 保存在此目录，进程启动后会自动创建
+  file-dir: ./data/export
+  # 每页行数。种子数据共 60 行，默认 20 时日志里能看到 33%、66%、100% 三档进度
+  page-size: 20
+  executor:
+    core-pool-size: 2
+    max-pool-size: 4
+    queue-capacity: 100
+    thread-name-prefix: excel-export-
+
+logging:
+  level:
+    com.example.excelexport: INFO
