@@ -1,6 +1,7 @@
 package com.example.excelexport.application.service;
 
 import com.example.excelexport.application.event.ExportRequestedEvent;
+import com.example.excelexport.application.export.ExportDefinitionRegistry;
 import com.example.excelexport.application.export.ExportHandlerRegistry;
 import com.example.excelexport.domain.employee.EmployeeExportQuery;
 import com.example.excelexport.domain.export.PagedExportHandler;
@@ -108,7 +109,12 @@ public class ExportApplicationServiceTest {
                                                     LocalFileStorage storage) {
         ExportHandlerRegistry registry = new ExportHandlerRegistry(
                 Collections.<PagedExportHandler<?, ?>>singletonList(new StubHandler()));
-        return new ExportApplicationService(repository, registry, publisher, storage);
+        ExportDefinitionRegistry definitions = new ExportDefinitionRegistry(
+                registry,
+                Collections.<PagedExportHandler<?, ?>>singletonList(new StubHandler()),
+                null,
+                null);
+        return new ExportApplicationService(repository, definitions, publisher, storage);
     }
 
     private static final class RecordingPublisher implements ApplicationEventPublisher {

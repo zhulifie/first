@@ -12,8 +12,14 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * 所有导出共用的执行器：按页查询、把这一页写入工作簿、更新进度，然后丢掉这一页。
- * 不把各页收集成一个大列表，也不一次查出全表。
+ * 场景一：单 sheet 明细导出。按页查询、把这一页写入工作簿、更新进度，然后丢掉这一页。
+ * 不把各页收集成一个大列表，也不一次查出全表。员工导出（{@code company-employee}）走这个方法。
+ *
+ * <p>另外两个场景各有自己的公共方法，循环各自写在自己的类里，不调用这里：
+ * <ul>
+ *   <li>多 sheet 导出：{@link MultiSheetStreamingExcelExporter#execute}</li>
+ *   <li>统计报表导出（SQL 有 GROUP BY 等聚合）：{@link StatisticsReportExcelExporter#execute}</li>
+ * </ul>
  */
 public final class StreamingExcelExporter {
 

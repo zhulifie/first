@@ -28,11 +28,12 @@ com.example.excelexport
 │   ├── service                ExportApplicationService：建任务、发布事件、查进度、取下载文件
 │   ├── event                  ExportRequestedEvent
 │   ├── listener               ExportRequestedListener：@Async 监听
-│   └── export                 员工导出插件、处理器注册表
+│   └── export                 员工导出插件、多 sheet / 统计报表导出示例、处理器注册表、按场景登记的 ExportDefinitionRegistry
 ├── domain                     领域层
 │   ├── employee               员工、查询参数、导出行、仓储接口
+│   ├── report                 部门统计结果、报表导出行、统计仓储接口
 │   ├── task                   任务、状态、任务仓储接口
-│   ├── export                 通用分页导出引擎、进度计算、Excel 写出端口
+│   ├── export                 三个导出公共方法（单 sheet / 多 sheet / 统计报表）、进度计算、Excel 写出端口
 │   └── storage                FileStorage 上传端口
 └── infrastructure             基础设施层
     ├── config                 @EnableAsync、线程池、MyBatis-Plus 分页插件、引擎装配
@@ -49,7 +50,9 @@ com.example.excelexport
 | 类 | 作用 |
 | --- | --- |
 | `PagedExportHandler<Q, R>` | 一种导出要提供的查询参数类型、行类型和分页查询 |
-| `StreamingExcelExporter` | 共用的分页循环、进度、写文件、成功或失败 |
+| `StreamingExcelExporter` | 场景一：单 sheet 明细导出的分页循环、进度、写文件、成功或失败 |
+| `MultiSheetStreamingExcelExporter` | 场景二：多 sheet 导出，每个 sheet 各自 count、算总页数、分页写入 |
+| `StatisticsReportExcelExporter` | 场景三：统计报表导出，按分组后的行数分页 |
 | `ExportProgress` | `已处理行数 * 100 / 总行数` |
 | `ExcelDocumentWriter` | 按页追加的写出端口，EasyExcel 实现在基础设施层 |
 | `FileStorage` | 保存（上传）端口 |
@@ -100,7 +103,7 @@ exportApplicationService.submit("order", query);
 
 4. `ExportRequestedListener.onExportRequested` 同时标了 `@EventListener` 和 `@Async("exportTaskExecutor")`。`@EnableAsync` 在 `infrastructure/config/ExportAsyncConfig.java`。
 5. 该方法跑在名为 `exportTaskExecutor` 的 `ThreadPoolTaskExecutor` 上。线程名前缀默认是 `excel-export-`。
-6. 监听器按事件里的导出编码找到 `PagedExportHandler`，调用 `StreamingExcelExporter`。
+6. 监听器按事件里的导出编码查 `ExportDefinitionRegistry`，判断属于哪个场景，再调用对应的公共导出方法（见下文「异步导出的三个公共方法」）。
 7. 引擎把状态改为 `RUNNING`，分页写出，最后改为 `SUCCESS` 或 `FAILED`。
 
 线程池和 `@EnableAsync` 在 `ExportAsyncConfig`。`ExportAsyncConfigurer` 把同一个 Bean 设成 `@Async` 的默认执行器，避免落到 `SimpleAsyncTaskExecutor`。核心线程数、最大线程数、队列容量、线程名前缀都在 `application.yml` 的 `export.executor` 下。队列满了使用 `AbortPolicy`，提交接口会把任务标成 `FAILED`，错误信息是线程池已满。
@@ -203,6 +206,8 @@ spring:
 export:
   file-dir: ./data/export
   page-size: 20
+  # 多 sheet 导出：单个 sheet 的数据行上限，默认 1,048,575
+  sheet-max-data-rows: 1048575
   executor:
     core-pool-size: 2
     max-pool-size: 4
@@ -225,9 +230,122 @@ java -jar target/async-excel-export-1.0.0.jar
 
 默认端口 8080。数据库连不上时应用起不来；导出过程中查询失败会把该任务标成 `FAILED`，错误信息写在任务上。
 
-## 三个接口
+## 异步导出的三个公共方法（按场景分开）
 
-### 1. 提交导出
+按要求，不同场景各用一个公共方法，不融合成一个方法。
+三种导出场景各有一个公共方法，每个方法的分页循环都写在自己的方法里，三个方法之间不互相调用，也没有再抽一个三方共用的分页循环。
+
+| 场景 | 公共方法 | 提交入口 | 导出编码 |
+|------|----------|----------|----------|
+| 单 sheet 明细导出 | `domain/export/StreamingExcelExporter#execute(taskId, PagedExportHandler, query, pageSize)` | `POST /api/employees/exports` | `company-employee` |
+| 多 sheet 导出 | `domain/export/MultiSheetStreamingExcelExporter#execute(taskId, MultiSheetExportDefinition, query, pageSize)` | `POST /api/employees/exports/status-sheets` | `company-employee-status-sheets` |
+| 统计报表导出（SQL 有 GROUP BY / SUM / COUNT） | `domain/export/StatisticsReportExcelExporter#execute(taskId, StatisticsReportExportHandler, query, pageSize)` | `POST /api/employees/exports/department-report` | `department-statistics-report` |
+
+进度和下载都用原来的接口：`GET /api/exports/{taskId}`、`GET /api/exports/{taskId}/download`。本项目没有登录鉴权，三个入口都不需要 token。
+
+### 调用方怎么选
+
+异步方式不变：提交时用 `ApplicationEventPublisher` 发布 `ExportRequestedEvent`，监听方法是 `@Async("exportTaskExecutor")`，跑在自建线程池上。
+
+`ExportApplicationService.submit` 先用 `ExportDefinitionRegistry#queryTypeOf(code)` 校验编码已注册、查询参数类型匹配。
+`ExportRequestedListener#onExportRequested` 按导出编码查 `ExportDefinitionRegistry#sceneOf(code)` 得到场景，再调用对应的公共方法：
+
+```java
+ExportScene scene = definitionRegistry.sceneOf(event.getExportCode());
+switch (scene) {
+    case MULTI_SHEET:
+        multiSheetStreamingExcelExporter.execute(...);   // 多 sheet
+        break;
+    case STATISTICS_REPORT:
+        statisticsReportExcelExporter.execute(...);      // 统计报表
+        break;
+    case SINGLE_SHEET:
+    default:
+        streamingExcelExporter.execute(...);             // 单 sheet 明细
+        break;
+}
+```
+
+这里只是分发。新增一种导出时：
+- 单 sheet 明细：实现 `PagedExportHandler`（照 `EmployeePagedExportHandler`）。
+- 多 sheet：实现 `MultiSheetExportDefinition`，里面列出若干个 `ExportSheet`，每个 sheet 有自己的 sheet 名、行类型、`count`、`fetchPage`（照 `EmployeeStatusMultiSheetExportDefinition`）。
+- 统计报表：实现 `StatisticsReportExportHandler`（照 `DepartmentStatisticsReportHandler`）。
+
+三种场景的导出编码不能重复，启动时 `ExportDefinitionRegistry` 会检查。
+
+### 多 sheet 导出的步骤
+
+打开一个工作簿，先把每个 sheet 的总条数查出来，合计作为进度的分母。然后按 sheet 列表逐个处理，对每个 sheet：
+
+1. 查这个 sheet 的总条数；
+2. 算总页数：总条数为 0 时是 0，否则 `(总条数 + 每页条数 - 1) / 每页条数`；
+3. 从第 1 页到总页数，逐页查询、写入当前 sheet、丢掉这一页。
+
+没有数据的 sheet 仍然会出现在文件里，并带表头。
+
+xlsx 单个 sheet 最多 1,048,576 行（含表头），所以数据行上限是 1,048,575。某个 sheet 的数据超过上限时，接着写到下一个 sheet，名称是「原名_2」「原名_3」。上限可配置：
+
+```yaml
+export:
+  sheet-max-data-rows: 1048575   # 环境变量 EXPORT_SHEET_MAX_DATA_ROWS
+```
+
+同一个工作簿里不同 sheet 可以有不同的行类型：多 sheet 用 `MultiSheetExcelWorkbookFactory`，工作簿级别不绑定行类型，`startSheet(sheetNo, sheetName, rowType)` 时按 sheet 设置表头。单 sheet 路径继续用原来的 `ExcelDocumentWriterFactory`，没有改。
+
+示例「在职员工」「离职员工」：每个 sheet 固定自己的在职状态，提交参数里的姓名、部门、职位、性别会同时作用到两个 sheet；提交参数里的 status 会被 sheet 自己的状态覆盖。
+
+```bash
+curl -s -X POST http://localhost:8080/api/employees/exports/status-sheets \
+  -H 'Content-Type: application/json' -d '{}'
+```
+
+种子数据 60 行时，文件里是「在职员工」54 行、「离职员工」6 行。把 `EXPORT_SHEET_MAX_DATA_ROWS=25` 启动再导一次，「在职员工」会拆成「在职员工」「在职员工_2」「在职员工_3」，分别 25、25、4 行。
+
+### 统计报表导出的 SQL 写法
+
+分页的单位是分组之后的一行（例如一个部门一行），不是原始明细。不要先查出全部明细再在内存里分组。
+
+总数：用手写子查询统计分组后的行数，不用 MyBatis-Plus 分页插件对 GROUP BY 自动生成的 count（可能算成明细行数）：
+
+```sql
+SELECT COUNT(*) FROM (
+    SELECT department
+    FROM company_employee
+    WHERE status = 1          -- 可选过滤条件
+    GROUP BY department
+) t
+```
+
+分页：在 GROUP BY 之后排序，排序字段必须能唯一确定一组，再 LIMIT：
+
+```sql
+SELECT department, COUNT(*) AS employee_count, SUM(salary) AS salary_sum
+FROM company_employee
+WHERE status = 1
+GROUP BY department
+ORDER BY department
+LIMIT offset, pageSize
+```
+
+代码位置：`infrastructure/persistence/mapper/DepartmentStatisticsMapper`。分页那一页关掉插件自带的 count，和员工导出一致：
+
+```java
+Page<DepartmentStatisticsDO> page = new Page<>(pageNo, pageSize, false);
+mapper.selectDepartmentGroupPage(page, query);
+```
+
+`StatisticsReportExcelExporter` 里：分组后行数为 0 时总页数是 0（仍写表头），否则 `(分组后行数 + 每页条数 - 1) / 每页条数`，从第 1 页到总页数逐页写入。
+
+```bash
+curl -s -X POST http://localhost:8080/api/employees/exports/department-report \
+  -H 'Content-Type: application/json' -d '{}'
+```
+
+种子数据时，sheet「部门统计」有 6 行，列是 部门 / 人数 / 薪资合计。
+
+## 接口
+
+### 1. 提交导出（单 sheet 明细）
 
 立刻返回任务号，不等待文件生成。请求体可以省略，也可以只填要筛选的字段。
 
@@ -293,4 +411,4 @@ mvn -q -DskipTests package
 mvn -q test
 ```
 
-单元测试不连接 MySQL。它们覆盖进度公式、分页写出时不累积全量、事件提交后任务仍是排队、自定义线程池上的 `@Async`、EasyExcel 多页追加，以及四层依赖方向。
+除 `DepartmentStatisticsMapperDbTest` 外，单元测试不连接 MySQL；这个测试连本机 `excel_export` 库，只读验证统计报表的分组 count 和分页 SQL，库不可用时跳过。测试覆盖进度公式、分页写出时不累积全量、事件提交后任务仍是排队、自定义线程池上的 `@Async`、EasyExcel 多页追加、多 sheet 每个 sheet 各自 count 和分页、超过单 sheet 行数上限时拆到「原名_2」、统计报表按分组后行数分页不重复不遗漏、监听器按导出编码分发到三个公共方法，以及四层依赖方向。

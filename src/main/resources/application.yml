@@ -26,6 +26,9 @@ export:
   file-dir: ./data/export
   # 每页行数。种子数据共 60 行，默认 20 时日志里能看到 33%、66%、100% 三档进度
   page-size: 20
+  # 多 sheet 导出：单个 sheet 的数据行上限。xlsx 单 sheet 最多 1,048,576 行（含表头），所以默认 1,048,575。
+  # 某个 sheet 超过这个行数时，多 sheet 导出方法接着写到「原名_2」「原名_3」。测试时可调小。
+  sheet-max-data-rows: ${EXPORT_SHEET_MAX_DATA_ROWS:1048575}
   executor:
     core-pool-size: 2
     max-pool-size: 4
