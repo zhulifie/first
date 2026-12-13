@@ -412,3 +412,14 @@ mvn -q test
 ```
 
 除 `DepartmentStatisticsMapperDbTest` 外，单元测试不连接 MySQL；这个测试连本机 `excel_export` 库，只读验证统计报表的分组 count 和分页 SQL，库不可用时跳过。测试覆盖进度公式、分页写出时不累积全量、事件提交后任务仍是排队、自定义线程池上的 `@Async`、EasyExcel 多页追加、多 sheet 每个 sheet 各自 count 和分页、超过单 sheet 行数上限时拆到「原名_2」、统计报表按分组后行数分页不重复不遗漏、监听器按导出编码分发到三个公共方法，以及四层依赖方向。
+
+## 给 AI 编码助手
+
+新增或修改异步 Excel 导出时，先读 skill，再按现有三种导出实现扩展：
+
+- `.cursor/skills/async-excel-export/SKILL.md`
+- `.claude/skills/async-excel-export/SKILL.md`
+- `.agents/skills/async-excel-export/SKILL.md`
+
+三份内容相同。
+
