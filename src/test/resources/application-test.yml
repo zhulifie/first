@@ -1,0 +1,20 @@
+spring:
+  datasource:
+    driver-class-name: org.h2.Driver
+    url: jdbc:h2:mem:excel_export;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE
+    username: sa
+    password: ""
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:test-schema.sql
+
+auth:
+  jwt:
+    # 仅测试环境使用的密钥，不要用于任何真实环境
+    secret: test-only-jwt-secret-for-integration-tests-0123456789
+    expiration-seconds: 3600
+
+export:
+  file-dir: target/test-export-data
+  page-size: 100

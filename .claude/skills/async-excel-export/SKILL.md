@@ -23,10 +23,10 @@ description: >
 
 进度和下载与场景无关，已经是通用接口，新导出不要再写一套：
 
-- `GET /api/exports/{taskId}`：`ExportTaskController.progress` → `ExportApplicationService.requireTask`
-- `GET /api/exports/{taskId}/download`：`ExportTaskController.download` → `ExportApplicationService.requireDownloadableFile`
+- `GET /api/exports/{taskId}`：`ExportTaskController.progress` → `ExportApplicationService.requireTask(taskId, ownerId)`
+- `GET /api/exports/{taskId}/download`：`ExportTaskController.download` → `ExportApplicationService.requireDownloadableFile(taskId, ownerId)`
 
-本项目没有登录鉴权。三个提交入口和进度、下载都不需要 token。
+鉴权是 Spring Security + JWT：`POST /api/auth/register`、`POST /api/auth/login` 免登录，其余 `/api/**`（三个提交入口、进度、下载）必须带 `Authorization: Bearer <token>`，未登录 401；任务绑定提交用户，查/下载别人的任务统一 404。
 
 监听器按编码选方法，分发逻辑在 `ExportRequestedListener.onExportRequested`，不要把三个 `execute` 收成一个：
 
@@ -49,7 +49,7 @@ switch (scene) {
 }
 ```
 
-`pageSize` 来自配置 `export.page-size`（默认 20），由监听器构造器注入。插件的 `fetchPage` 使用方法参数里的 `pageNo`、`pageSize`，不要自己再读配置。
+`pageSize` 来自配置 `export.page-size`（默认 1000，启动校验 100–5000），由监听器构造器注入。插件的 `fetchPage` 使用方法参数里的 `pageNo`、`pageSize`，不要自己再读配置。
 
 ## 必须遵守的约束
 
@@ -60,7 +60,7 @@ switch (scene) {
 3. **DDD 四层，依赖只向内。** `interfaces → application → domain`。`infrastructure` 实现 domain 的接口。控制器不访问 Mapper，不依赖 infrastructure。application 不依赖 infrastructure，也不引用 `ThreadPoolTaskExecutor`。domain 不依赖 Spring、MyBatis、EasyExcel 的写出 API。导出行上的 `@ExcelProperty`（`com.alibaba.excel.annotation`）可以留在 domain，这是现有写法。`LayerDependencyTest` 会检查这些方向。
 4. **异步只发事件。** `ExportApplicationService.submit` 不调用 `executor.execute`，也不使用 Spring Boot 自带的 `applicationTaskExecutor`。它调用 `ApplicationEventPublisher.publishEvent(new ExportRequestedEvent(...))`。
 5. **监听方法 `@Async`，跑在自建线程池上。** `ExportRequestedListener.onExportRequested` 同时有 `@EventListener` 和 `@Async("exportTaskExecutor")`。线程池 Bean 在 `ExportAsyncConfig`，名称是 `ExportAsyncConfig.EXECUTOR_BEAN_NAME`（`exportTaskExecutor`），类型是 `ThreadPoolTaskExecutor`。`@EnableAsync` 在同一个配置类上。`ExportAsyncConfigurer.getAsyncExecutor` 把这个 Bean 设成 `@Async` 的默认执行器，避免落到 `SimpleAsyncTaskExecutor`。拒绝策略是 `AbortPolicy`。核心线程数、最大线程数、队列容量、线程名前缀在 `application.yml` 的 `export.executor` 下，线程名前缀默认 `excel-export-`。
-6. **不要改成 `@TransactionalEventListener`。** 任务不在数据库事务里，没有事务时那种监听不会执行。
+6. **不要改成 `@TransactionalEventListener`。** 提交不在数据库事务里，没有事务时那种监听不会执行。状态转换在仓储层用数据库条件更新 CAS，重复事件只有一个能抢占。
 7. **`@Async` 靠 Spring 代理。** `onExportRequested` 必须是 public，并由容器从外部调用。不要在同一个类里面直接调用它。
 8. **MyBatis-Plus 必须有分页插件。** `MybatisPlusConfig` 注册了 `PaginationInnerInterceptor`。没有它时 `selectPage` 会忽略页大小并把整表查出来。分页查询使用 `new Page<DO>(pageNo, pageSize, false)`：第三个参数 `false` 关掉插件自带的 count。明细总数用 `selectCount`，统计报表总数用手写子查询。
 9. **EasyExcel 用 SXSSF 流式写出。** `EasyExcelDocumentWriterFactory` 和 `EasyExcelMultiSheetWorkbookFactory` 都是 `.inMemory(Boolean.FALSE)`。不要打开 `inMemory(true)`。单 sheet 和统计报表走 `ExcelDocumentWriterFactory.open(file, rowType, sheetName)`。多 sheet 走 `MultiSheetExcelWorkbookFactory.open(file)`，工作簿级别不绑定行类型，每个 sheet 在 `startSheet(sheetNo, sheetName, rowType)` 时按自己的行类型写表头。同一个工作簿里不同 sheet 可以有不同的列。
@@ -77,14 +77,15 @@ switch (scene) {
 - `ExportHandlerRegistry`、`ExportDefinitionRegistry`：启动时按 Spring 注入的列表登记
 - `StreamingExcelExporter`、`MultiSheetStreamingExcelExporter`、`StatisticsReportExcelExporter`、`ExportProgress`
 - `EasyExcelDocumentWriterFactory`、`EasyExcelMultiSheetWorkbookFactory`
-- `InMemoryExportTaskRepository`：任务在进程内的 `ConcurrentHashMap`。库里只有业务表 `company_employee`，不要加导出任务表，不要改成消息队列
+- `DbExportTaskRepository`：任务落在 `export_task` 表（用户在 `app_user` 表），状态转换用条件更新 CAS。事件仍是 JVM 内发布，不要擅自改成消息队列
+- `infrastructure/security`：Spring Security 配置、JWT 签发/校验过滤器（HS256、无状态、关闭 CSRF）
 - `LocalFileStorage`：当前唯一生效的 `FileStorage` Bean
 - `ExportTaskController`、`ExportTaskAssembler`、`ExportTaskResponse`、`ApiExceptionHandler`
 - `MybatisPlusConfig`、`ExcelExportApplication`（`@MapperScan("com.example.excelexport.infrastructure.persistence.mapper")`）
 
 `AliyunOssFileStoragePseudoCode` 不是 Spring Bean，不能当真实上传用。以后要换存储，另写一个 `FileStorage` 实现并且只注册那一个 Bean。
 
-任务状态只在当前进程内存里。重启、崩溃或多实例之后，旧任务号会 404，磁盘上的 xlsx 还在，但没有任务记录指向它们。不要把 `InMemoryExportTaskRepository` 直接用于多实例生产环境。
+任务状态在 `export_task` 表里，重启后仍可查询/下载。文件仍存本机、事件仍是 JVM 内发布，多实例时执行与文件不在同一实例的问题未解决（需 MQ/Outbox + 对象存储）。测试用的 `InMemoryExportTaskRepository` 在 test 源码里，不要注册成生产 Bean。
 
 ## 查询入参和导出行怎么换
 
@@ -123,26 +124,27 @@ Excel 里的性别、状态、金额、日期在**当前页**的行转换里格�
 
 ## 异步怎么提交
 
-应用服务的方法签名是 `ExportApplicationService.submit(String exportCode, Object query)`，返回 `ExportTask`。
+应用服务的方法签名是 `ExportApplicationService.submit(Long ownerId, String exportCode, Object query)`，返回 `ExportTask`。
 
 它做的事：
 
 1. 编码空白则抛 `IllegalArgumentException`（「导出类型不能为空」）。
 2. `definitionRegistry.queryTypeOf(exportCode)` 确认编码已注册，并校验查询参数类型。
-3. `ExportTask.queued(exportCode)` 生成 UUID 任务号，状态 `QUEUED`，进度 0。
-4. `taskRepository.save(task)` 放进内存。
+3. `ExportTask.queued(ownerId, exportCode, scene, queryParams)` 生成 UUID 任务号，状态 `QUEUED`，进度 0。
+4. `taskRepository.save(task)` 落到 `export_task` 表。
 5. `eventPublisher.publishEvent(new ExportRequestedEvent(this, taskId, exportCode, query))`。
-6. 立刻返回任务。此时状态仍是 `QUEUED`，文件还没写。
+6. 立刻返回任务快照。正常情况下状态是 `QUEUED`（异步线程可能已开始甚至跑完，以进度接口为准）；队列满时返回 `FAILED`/`EXPORT_REJECTED`。ownerId 为空时在建任务前抛 `IllegalArgumentException`。
 
-队列满时 `publishEvent` 会带出 `RejectedExecutionException`。`submit` 把任务标成 `FAILED`，错误信息是「导出线程池已满，请稍后重试」，并且不把这个拒绝异常再抛出去。其他运行时异常会先 `fail` 再抛出。
+队列满时 `publishEvent` 会带出 `RejectedExecutionException`。`submit` 用 CAS 把任务标成 `FAILED`（错误码 `EXPORT_REJECTED`），并且不把这个拒绝异常再抛出去。其他运行时异常会先 `tryFail` 再抛出。
 
 控制器只做这一件事（以单 sheet 为例，另外两个入口同样）：
 
 ```java
 @PostMapping
-public ExportTaskResponse submit(@RequestBody(required = false) EmployeeExportRequest request) {
+public ExportTaskResponse submit(@AuthenticationPrincipal AuthenticatedUser currentUser,
+                                 @RequestBody(required = false) EmployeeExportRequest request) {
     return ExportTaskAssembler.toResponse(
-            exportApplicationService.submit(EmployeePagedExportHandler.CODE, toQuery(request)));
+            exportApplicationService.submit(currentUser.getId(), EmployeePagedExportHandler.CODE, toQuery(request)));
 }
 ```
 
@@ -164,19 +166,19 @@ public ExportTaskResponse submit(@RequestBody(required = false) EmployeeExportRe
 
 状态只有 `ExportTaskStatus` 的四个值：`QUEUED`、`RUNNING`、`SUCCESS`、`FAILED`。
 
-引擎在确认任务存在且仍是 `QUEUED` 之后调用 `task.markRunning()`。非排队任务直接跳过。然后：
+引擎先用 `taskRepository.tryMarkRunning(taskId)` 做 CAS 抢占（`QUEUED→RUNNING`），抢不到（重复事件/终态）直接跳过，不改状态。然后：
 
 1. `count` 得到分母。总行数小于 0 时按 0。
 2. 按页 `fetchPage`，`ExcelDocumentWriter.write` 或 `MultiSheetExcelWorkbook.write` 追加这一页。
-3. `task.updateProgress(ExportProgress.percent(已处理行数, 总行数))`。
+3. `taskRepository.updateProgress(taskId, ExportProgress.percent(已处理行数, 总行数))`。
 
-`ExportProgress.percent`：总行数或已处理行数小于等于 0 时返回 0；已处理不少于总数时返回 100；否则 `(int) (processed * 100 / total)`。总行数为 0 不除零，写出只有表头的文件，随后成功。
+`ExportProgress.percent`：总行数或已处理行数小于等于 0 时返回 0；写入阶段封顶 99；否则 `(int) (processed * 100 / total)`。总行数为 0 不除零，写出只有表头的文件，随后成功。结束时校验已处理行数与总数一致，不一致标 `FAILED`（`EXPORT_ROW_COUNT_MISMATCH`）并删除半成品；单 sheet/统计报表总数超 1,048,575 直接失败（`EXPORT_TOO_LARGE`）。
 
-`FileStorage.complete` 成功之后才 `task.succeed(stored)`。`succeed` 把进度写成 100、状态写成 `SUCCESS`。所以最后一页写完时进度可能已经是 100，状态仍是 `RUNNING`。
+`FileStorage.complete` 成功之后才 `taskRepository.trySucceed(taskId, stored, fileName, fileSize)`，进度写成 100、状态写成 `SUCCESS`；CAS 失败则删除文件。禁止空路径成功。
 
 下载只看状态是不是 `SUCCESS`，不看进度是不是 100。`requireDownloadableFile` 在状态不是 `SUCCESS` 时抛 `ExportNotReadyException`，消息是「任务尚未成功: {taskId}，当前状态: {status}」，HTTP 409。文件不存在抛 `ExportFileMissingException`，消息是「导出文件不存在或已被删除: {taskId}」，HTTP 404。任务号不存在抛 `ExportTaskNotFoundException`，消息是「导出任务不存在: {taskId}」，HTTP 404。
 
-响应字段固定为 `ExportTaskResponse`：`taskId`、`exportCode`、`status`、`progressPercent`、`filePath`、`errorMessage`、`createdTime`（`yyyy-MM-dd HH:mm:ss`）。
+响应字段固定为 `ExportTaskResponse`：`taskId`、`exportCode`、`status`、`progressPercent`、`fileName`、`fileSize`、`errorCode`、`createdTime`、`finishedTime`、`expiresAt`。不返回服务器绝对路径和原始错误信息。
 
 下载的 `Content-Type` 是 `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`。`Content-Disposition` 里 ASCII 的 `filename` 用磁盘文件名；`filename*` 在 `ExportTaskController.contentDisposition` 里写死为「公司员工.xlsx」。这是现有控制器的行为。新导出继续用这个下载接口，不要为了改中文文件名再复制一个下载控制器。
 
@@ -190,12 +192,12 @@ xlsx 单个 sheet 最多 1,048,576 行（含表头），数据行上限是 `Mult
 
 ## 文件存在哪
 
-目录由 `export.file-dir` 决定，默认是进程工作目录下的 `./data/export`。`LocalFileStorage` 在启动时 `createDirectories`。
+目录由 `export.file-dir`（环境变量 `EXPORT_FILE_DIR`）决定，默认是进程工作目录下的 `./data/export`。数据库与 JWT 配置走环境变量 `DB_URL`/`DB_USERNAME`/`DB_PASSWORD`/`JWT_SECRET`，无默认值。`LocalFileStorage` 在启动时 `createDirectories`。
 
 引擎的顺序：
 
 1. `FileStorage.allocate(fileName)` 得到本地路径，按页写入这个路径。
-2. 工作簿 `close` 成功之后，`FileStorage.complete(path)`。本地实现不上传，返回绝对路径，记到任务的 `filePath`。
+2. 工作簿 `close` 成功之后，`FileStorage.complete(path)`。本地实现不上传，返回绝对路径，记到任务表的内部 `file_path` 列，不对外返回。
 3. 写出或关闭失败时 `FileStorage.deleteQuietly`，任务 `FAILED`。`complete` 失败同样删除文件并 `FAILED`。
 
 文件名是 `{前缀}-{任务号}.xlsx`。前缀用插件的 `fileNamePrefix()`，空白则退回 `code()`。前缀里非 `A-Za-z0-9-_` 的字符换成 `_`，任务号里非 `A-Za-z0-9-` 的字符去掉。现有前缀：
@@ -224,7 +226,7 @@ xlsx 单个 sheet 最多 1,048,576 行（含表头），数据行上限是 `Mult
 3. **application**  
    新增 `@Component`，实现 `PagedExportHandler<新查询, 新行>`，照 `EmployeePagedExportHandler` 实现这七个方法：`code`、`queryType`、`rowType`、`sheetName`、`fileNamePrefix`、`count`、`fetchPage`。`fetchPage` 向仓储要一页，转成行，返回新列表。不要在字段里缓存全表。`CODE` 用 `public static final String`。
 4. **interfaces**  
-   需要新筛选字段时加请求 DTO。加一个 `@RestController`，`POST` 里调用 `exportApplicationService.submit(新处理器.CODE, toQuery(request))`，用 `ExportTaskAssembler.toResponse` 返回。不要在这里查进度或下载。
+   需要新筛选字段时加请求 DTO。加一个 `@RestController`，`POST` 里调用 `exportApplicationService.submit(currentUser.getId(), 新处理器.CODE, toQuery(request))`（currentUser 为 `@AuthenticationPrincipal AuthenticatedUser`），用 `ExportTaskAssembler.toResponse` 返回。不要在这里查进度或下载。
 
 不需要改监听器、三个引擎、线程池、任务仓储、文件存储。
 
@@ -256,7 +258,7 @@ public List<EmployeeExcelRow> fetchPage(EmployeeExportQuery query, int pageNo, i
 2. 每个 sheet 的行类型。列相同就复用 `EmployeeExcelRow`。列不同则各自一个带 `@ExcelProperty` 的行类。
 3. 每个 sheet 一个类，实现 `ExportSheet<Q, R>`，**不要**实现 `PagedExportHandler`，**不要**加 `@Component`。方法是 `sheetName`、`rowType`、`count`、`fetchPage`。
 4. 一个 `@Component`，实现 `MultiSheetExportDefinition<Q>`。方法是 `code`、`queryType`、`fileNamePrefix`、`sheets`。`sheets()` 返回构造时装好的不可变列表，顺序就是写出顺序。列表不能为空，否则引擎把任务标成 `FAILED`（「多 sheet 导出至少要定义一个 sheet」）。
-5. 一个提交用的 `POST`，`exportApplicationService.submit(定义类.CODE, query)`。
+5. 一个提交用的 `POST`，`exportApplicationService.submit(currentUser.getId(), 定义类.CODE, query)`。
 
 现有示例是两个 sheet：「在职员工」固定 `status = 1`，「离职员工」固定 `status = 0`。提交参数里的姓名、部门、职位、性别会同时作用到两个 sheet；提交参数里的 `status` 被 sheet 自己的状态覆盖。覆盖时新建查询对象，不要改调用方手里的那一个。`EmployeeStatusExportSheet.withStatus`：
 
@@ -317,7 +319,7 @@ LIMIT offset, pageSize
 
 5. `@Repository` 实现把 DO 转成领域对象 `DepartmentStatistics`，不要把 `Page` 传出基础设施层。
 6. `@Component` 实现 `StatisticsReportExportHandler<Q, R>`，照 `DepartmentStatisticsReportHandler`：`code`、`queryType`、`rowType`、`sheetName`、`fileNamePrefix`、`count`、`fetchPage`。`fetchPage` 只转换这一页分组结果。现有 sheet 名是「部门统计」，前缀是 `department-statistics-report`。
-7. `POST` 提交，`exportApplicationService.submit(DepartmentStatisticsReportHandler.CODE, query)` 这种形式，编码换成新处理器的 `CODE`。
+7. `POST` 提交，`exportApplicationService.submit(currentUser.getId(), DepartmentStatisticsReportHandler.CODE, query)` 这种形式，编码换成新处理器的 `CODE`。
 
 `StatisticsReportExcelExporter` 里：分组后行数为 0 时总页数是 0，仍写表头；否则按总页数从第 1 页写到最后一页。插件不用实现这个循环。
 
@@ -339,7 +341,7 @@ LIMIT offset, pageSize
 
 只读 `company_employee`、筛选列又与员工相同的，不要新建查询类和表，复用 `EmployeeExportQuery`、`EmployeeExportRequest`、`CompanyEmployeeRepository`。
 
-业务表若是新的，可以加表和 `sql/` 脚本。导出任务仍然不要落库。
+业务表若是新的，可以加表和 `sql/` 脚本。导出任务统一落在 `export_task` 表，不要为新导出再建任务表。
 
 ## 实现后自检
 
@@ -349,4 +351,4 @@ LIMIT offset, pageSize
 - 没有任何字段累积全部分页结果。`Page` 的第三个参数是 `false`。
 - 控制器只调用 `ExportApplicationService.submit`。没有新的进度接口、下载接口、线程池或 `executor.execute`。
 - 领域层没有 MyBatis、没有 Spring、没有 EasyExcel 的 write API。
-- 提交后立刻返回 `QUEUED`。进度用 `GET /api/exports/{taskId}`。只有 `SUCCESS` 时 `GET /api/exports/{taskId}/download` 才返回文件；`RUNNING` 即使进度已经是 100 也是 409。
+- 提交后立刻返回 `QUEUED`。进度用 `GET /api/exports/{taskId}`。只有 `SUCCESS` 时 `GET /api/exports/{taskId}/download` 才返回文件；写入阶段进度封顶 99，`RUNNING` 时下载是 409，100 只出现在 `SUCCESS`。

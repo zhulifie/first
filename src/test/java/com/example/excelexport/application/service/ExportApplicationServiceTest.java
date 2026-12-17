@@ -40,7 +40,7 @@ public class ExportApplicationServiceTest {
         RecordingPublisher publisher = new RecordingPublisher();
         ExportApplicationService service = service(repository, publisher, new LocalFileStorage(tempDir.toString()));
 
-        ExportTask task = service.submit(StubHandler.CODE, EmployeeExportQuery.empty());
+        ExportTask task = service.submit(1L, StubHandler.CODE, EmployeeExportQuery.empty());
 
         assertEquals(ExportTaskStatus.QUEUED, task.snapshot().getStatus());
         assertEquals(0, task.snapshot().getProgressPercent());
@@ -68,7 +68,7 @@ public class ExportApplicationServiceTest {
         };
         ExportApplicationService service = service(repository, publisher, new LocalFileStorage(tempDir.toString()));
 
-        ExportTask task = service.submit(StubHandler.CODE, EmployeeExportQuery.empty());
+        ExportTask task = service.submit(1L, StubHandler.CODE, EmployeeExportQuery.empty());
 
         assertEquals(ExportTaskStatus.FAILED, task.snapshot().getStatus());
         assertTrue(task.snapshot().getErrorMessage().contains("线程池已满"));
@@ -79,14 +79,14 @@ public class ExportApplicationServiceTest {
         InMemoryExportTaskRepository repository = new InMemoryExportTaskRepository();
         LocalFileStorage storage = new LocalFileStorage(dir.toString());
         ExportApplicationService service = service(repository, new RecordingPublisher(), storage);
-        ExportTask task = ExportTask.queued(StubHandler.CODE);
+        ExportTask task = ExportTask.queued(1L, StubHandler.CODE, "SINGLE_SHEET", null);
         repository.save(task);
         task.markRunning();
         Path file = storage.allocate("company-employee-test.xlsx");
         Files.write(file, "excel".getBytes(StandardCharsets.UTF_8));
         task.succeed(storage.complete(file));
 
-        Path downloaded = service.requireDownloadableFile(task.snapshot().getTaskId());
+        Path downloaded = service.requireDownloadableFile(task.snapshot().getTaskId(), 1L);
 
         assertEquals(file.toAbsolutePath().normalize(), downloaded);
         assertTrue(Files.exists(downloaded));
@@ -96,12 +96,17 @@ public class ExportApplicationServiceTest {
     public void downloadBeforeSuccessIsRejected() {
         InMemoryExportTaskRepository repository = new InMemoryExportTaskRepository();
         ExportApplicationService service = service(repository, new RecordingPublisher(), new LocalFileStorage(tempDir.toString()));
-        ExportTask task = ExportTask.queued(StubHandler.CODE);
+        ExportTask task = ExportTask.queued(1L, StubHandler.CODE, "SINGLE_SHEET", null);
         repository.save(task);
 
         assertThrows(ExportNotReadyException.class,
-                () -> service.requireDownloadableFile(task.snapshot().getTaskId()));
-        assertThrows(ExportTaskNotFoundException.class, () -> service.requireTask("missing"));
+                () -> service.requireDownloadableFile(task.snapshot().getTaskId(), 1L));
+        assertThrows(ExportTaskNotFoundException.class, () -> service.requireTask("missing", 1L));
+        // 别人的任务统一按不存在处理
+        assertThrows(ExportTaskNotFoundException.class,
+                () -> service.requireTask(task.snapshot().getTaskId(), 2L));
+        assertThrows(ExportTaskNotFoundException.class,
+                () -> service.requireDownloadableFile(task.snapshot().getTaskId(), 2L));
     }
 
     private static ExportApplicationService service(InMemoryExportTaskRepository repository,

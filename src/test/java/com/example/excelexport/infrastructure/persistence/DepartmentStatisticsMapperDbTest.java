@@ -44,8 +44,10 @@ public class DepartmentStatisticsMapperDbTest {
     @BeforeAll
     public static void setUp() throws Exception {
         url = env("EXCEL_EXPORT_DB_URL", "jdbc:mysql://127.0.0.1:3306/excel_export?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true");
-        username = env("DB_USERNAME", "root");
-        password = env("DB_PASSWORD", "root");
+        username = env("DB_USERNAME", null);
+        password = env("DB_PASSWORD", null);
+        Assumptions.assumeTrue(username != null && password != null,
+                "未设置 DB_USERNAME/DB_PASSWORD，跳过本机数据库测试");
         boolean reachable;
         try (Connection ignored = DriverManager.getConnection(url, username, password)) {
             reachable = true;

@@ -17,9 +17,11 @@ import org.springframework.context.annotation.Configuration;
 @Configuration
 public class ExportInfrastructureConfig {
 
-    public ExportInfrastructureConfig(@Value("${export.page-size:20}") int pageSize) {
-        if (pageSize <= 0) {
-            throw new IllegalArgumentException("export.page-size 必须大于 0，当前值: " + pageSize);
+    public ExportInfrastructureConfig(@Value("${export.page-size:1000}") int pageSize) {
+        // 启动期校验：太小会产生海量分页查询和进度更新，太大有把整表拉进内存的风险。
+        if (pageSize < 100 || pageSize > 5000) {
+            throw new IllegalArgumentException(
+                    "export.page-size 必须在 100 到 5000 之间，当前值: " + pageSize);
         }
     }
 
