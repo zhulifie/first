@@ -2,13 +2,19 @@ server:
   port: 8080
 
 spring:
+  autoconfigure:
+    exclude:
+      # 不使用 Spring Security 默认内存用户，登录只走 JWT
+      - org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration
   application:
     name: async-excel-export
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
-    url: jdbc:mysql://127.0.0.1:3306/excel_export?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
-    username: root
-    password: root
+    # 数据库连接信息全部走环境变量，不在仓库里写账号密码。
+    # 例：DB_URL=jdbc:mysql://127.0.0.1:3306/excel_export?... DB_USERNAME=... DB_PASSWORD=...
+    url: ${DB_URL:jdbc:mysql://127.0.0.1:3306/excel_export?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai}
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
   jackson:
     time-zone: Asia/Shanghai
 
@@ -20,12 +26,20 @@ mybatis-plus:
     db-config:
       id-type: auto
 
-# 导出任务状态在内存中，不使用这组配置以外的任务表。
+# JWT 鉴权。密钥必须由环境变量 JWT_SECRET 提供（至少 32 字节），仓库里不写默认密钥。
+auth:
+  # 自助注册开关。任何注册用户都能导出员工数据，生产环境如不开放注册请设为 false。
+  registration-enabled: ${AUTH_REGISTRATION_ENABLED:true}
+  jwt:
+    secret: ${JWT_SECRET}
+    expiration-seconds: ${JWT_EXPIRATION_SECONDS:86400}
+
+# 导出任务落在 export_task 表，文件仍保存在本机目录。
 export:
   # 生成的 xlsx 保存在此目录，进程启动后会自动创建
-  file-dir: ./data/export
-  # 每页行数。种子数据共 60 行，默认 20 时日志里能看到 33%、66%、100% 三档进度
-  page-size: 20
+  file-dir: ${EXPORT_FILE_DIR:./data/export}
+  # 每页行数，启动时校验必须在 100 到 5000 之间
+  page-size: ${EXPORT_PAGE_SIZE:1000}
   # 多 sheet 导出：单个 sheet 的数据行上限。xlsx 单 sheet 最多 1,048,576 行（含表头），所以默认 1,048,575。
   # 某个 sheet 超过这个行数时，多 sheet 导出方法接着写到「原名_2」「原名_3」。测试时可调小。
   sheet-max-data-rows: ${EXPORT_SHEET_MAX_DATA_ROWS:1048575}

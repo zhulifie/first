@@ -87,6 +87,28 @@ public class MultiSheetStreamingExcelExporterTest {
         }
     }
 
+
+    @Test
+    public void sheetRowCountMismatchMarksFailed() {
+        InMemoryExportTaskRepository repository = new InMemoryExportTaskRepository();
+        ExportTask task = ExportTask.queued("multi");
+        repository.save(task);
+        FakeSheet active = new FakeSheet("在职员工", 5, 0) {
+            @Override
+            public List<String> fetchPage(String query, int pageNo, int pageSize) {
+                return pageNo == 1 ? super.fetchPage(query, pageNo, pageSize)
+                        : Collections.<String>emptyList();
+            }
+        };
+        MultiSheetStreamingExcelExporter exporter = new MultiSheetStreamingExcelExporter(
+                new NoopStorage(), new SingleWorkbookFactory(new RecordingWorkbook()), repository, 1_048_575);
+
+        exporter.execute(task.snapshot().getTaskId(), definition(active), "q", 2);
+
+        assertEquals(ExportTaskStatus.FAILED, task.snapshot().getStatus());
+        assertEquals("EXPORT_ROW_COUNT_MISMATCH", task.snapshot().getErrorCode());
+    }
+
     private static MultiSheetExportDefinition<String> definition(final ExportSheet<String, ?>... sheets) {
         return new MultiSheetExportDefinition<String>() {
             @Override
@@ -111,7 +133,7 @@ public class MultiSheetStreamingExcelExporterTest {
         };
     }
 
-    private static final class FakeSheet implements ExportSheet<String, String> {
+    private static class FakeSheet implements ExportSheet<String, String> {
         private final String name;
         private final int total;
         private final int idOffset;

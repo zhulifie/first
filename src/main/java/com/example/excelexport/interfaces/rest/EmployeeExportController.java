@@ -1,11 +1,15 @@
 package com.example.excelexport.interfaces.rest;
 
 import com.example.excelexport.application.export.EmployeePagedExportHandler;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 import com.example.excelexport.application.service.ExportApplicationService;
+import com.example.excelexport.domain.auth.AuthenticatedUser;
 import com.example.excelexport.domain.employee.EmployeeExportQuery;
 import com.example.excelexport.interfaces.assembler.ExportTaskAssembler;
 import com.example.excelexport.interfaces.dto.EmployeeExportRequest;
 import com.example.excelexport.interfaces.dto.ExportTaskResponse;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -25,9 +29,10 @@ public class EmployeeExportController {
     }
 
     @PostMapping
-    public ExportTaskResponse submit(@RequestBody(required = false) EmployeeExportRequest request) {
+    public ExportTaskResponse submit(@AuthenticationPrincipal AuthenticatedUser currentUser,
+                                     @RequestBody(required = false) EmployeeExportRequest request) {
         return ExportTaskAssembler.toResponse(
-                exportApplicationService.submit(EmployeePagedExportHandler.CODE, toQuery(request)));
+                exportApplicationService.submit(requireUserId(currentUser), EmployeePagedExportHandler.CODE, toQuery(request)));
     }
 
     private static EmployeeExportQuery toQuery(EmployeeExportRequest request) {
@@ -40,5 +45,12 @@ public class EmployeeExportController {
                 request.getPosition(),
                 request.getGender(),
                 request.getStatus());
+    }
+
+    private static Long requireUserId(AuthenticatedUser currentUser) {
+        if (currentUser == null) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "未登录或登录已过期");
+        }
+        return currentUser.getId();
     }
 }

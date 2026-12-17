@@ -54,13 +54,17 @@ final class EasyExcelMultiSheetWorkbook implements MultiSheetExcelWorkbook {
             return;
         }
         closed = true;
-        for (PendingSheet sheet : sheets) {
-            if (!sheet.written) {
-                writer.write(new ArrayList<Object>(), sheet.writeSheet);
-                sheet.written = true;
+        try {
+            for (PendingSheet sheet : sheets) {
+                if (!sheet.written) {
+                    writer.write(new ArrayList<Object>(), sheet.writeSheet);
+                    sheet.written = true;
+                }
             }
+        } finally {
+            // 补写表头失败也要 finish，否则底层流和 SXSSF 临时文件会泄漏。
+            writer.finish();
         }
-        writer.finish();
         log.debug("多 sheet 工作簿已关闭, sheets={}", sheets.size());
     }
 

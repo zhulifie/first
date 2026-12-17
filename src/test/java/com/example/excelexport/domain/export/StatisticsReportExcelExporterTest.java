@@ -77,7 +77,29 @@ public class StatisticsReportExcelExporterTest {
         assertEquals(ExportTaskStatus.SUCCESS, task.snapshot().getStatus());
     }
 
-    private static final class GroupedHandler implements StatisticsReportExportHandler<String, String> {
+
+    @Test
+    public void rowCountMismatchMarksFailed() {
+        InMemoryExportTaskRepository repository = new InMemoryExportTaskRepository();
+        ExportTask task = ExportTask.queued("department-statistics-report");
+        repository.save(task);
+        GroupedHandler handler = new GroupedHandler(DETAIL_DEPARTMENTS) {
+            @Override
+            public List<String> fetchPage(String query, int pageNo, int pageSize) {
+                return pageNo == 1 ? super.fetchPage(query, pageNo, pageSize)
+                        : Collections.<String>emptyList();
+            }
+        };
+        StatisticsReportExcelExporter exporter = new StatisticsReportExcelExporter(
+                new NoopStorage(), new SingleWriterFactory(new RecordingWriter()), repository);
+
+        exporter.execute(task.snapshot().getTaskId(), handler, "q", 2);
+
+        assertEquals(ExportTaskStatus.FAILED, task.snapshot().getStatus());
+        assertEquals("EXPORT_ROW_COUNT_MISMATCH", task.snapshot().getErrorCode());
+    }
+
+    private static class GroupedHandler implements StatisticsReportExportHandler<String, String> {
         private final List<String> details;
         private long lastCount = -1L;
         private final List<Integer> pageNumbers = new ArrayList<Integer>();

@@ -74,31 +74,34 @@ public final class MultiSheetStreamingExcelExporter {
             log.warn("跳过非排队任务, taskId={}, status={}", taskId, task.snapshot().getStatus());
             return;
         }
-        if (pageSize <= 0) {
-            task.fail("分页大小必须大于 0");
-            return;
-        }
-        if (query != null && definition.queryType() != null && !definition.queryType().isInstance(query)) {
-            task.fail("查询参数类型不匹配，期望 " + definition.queryType().getName());
-            return;
-        }
-        List<? extends ExportSheet<?, ?>> sheets = definition.sheets();
-        if (sheets == null || sheets.isEmpty()) {
-            task.fail("多 sheet 导出至少要定义一个 sheet");
-            return;
-        }
-
         Path file = null;
         MultiSheetExcelWorkbook workbook = null;
         boolean written = false;
         try {
-            task.markRunning();
+            if (!taskRepository.tryMarkRunning(taskId)) {
+                log.warn("跳过非排队任务（重复事件或已被抢占）, taskId={}", taskId);
+                return;
+            }
+            // 参数校验放在抢占成功之后，重复事件不能把 RUNNING 任务打成 FAILED。
+            if (pageSize <= 0) {
+                throw new IllegalArgumentException("分页大小必须大于 0");
+            }
+            if (query != null && definition.queryType() != null && !definition.queryType().isInstance(query)) {
+                throw new IllegalArgumentException("查询参数类型不匹配，期望 " + definition.queryType().getName());
+            }
+            List<? extends ExportSheet<?, ?>> sheets = definition.sheets();
+            if (sheets == null || sheets.isEmpty()) {
+                throw new IllegalArgumentException("多 sheet 导出至少要定义一个 sheet");
+            }
 
             // 先把每个 sheet 的总条数查出来，合计作为进度的分母。
             long[] sheetTotals = new long[sheets.size()];
             long grandTotal = 0L;
             for (int i = 0; i < sheets.size(); i++) {
-                sheetTotals[i] = Math.max(0L, countOf(sheets.get(i), query));
+                sheetTotals[i] = countOf(sheets.get(i), query);
+                if (sheetTotals[i] < 0L) {
+                    throw new IllegalStateException("导出总数不能为负数: " + sheetTotals[i]);
+                }
                 grandTotal += sheetTotals[i];
             }
             log.info("多 sheet 导出开始, taskId={}, exportCode={}, sheets={}, grandTotal={}, pageSize={}, maxDataRowsPerSheet={}",
@@ -108,6 +111,7 @@ public final class MultiSheetStreamingExcelExporter {
             workbook = workbookFactory.open(file);
 
             long processed = 0L;
+            int lastPercent = -1;
             int nextSheetNo = 0;
             Set<String> usedSheetNames = new HashSet<String>();
 
@@ -132,6 +136,9 @@ public final class MultiSheetStreamingExcelExporter {
                                 taskId, sheet.sheetName(), pageNo);
                         break;
                     }
+                    if (size > pageSize) {
+                        throw new IllegalStateException("分页结果行数超过 pageSize, size=" + size + ", pageSize=" + pageSize);
+                    }
                     // 一页数据可能跨过单个 sheet 的行数上限，按剩余容量切开，分别写到当前 sheet 和下一个 sheet。
                     int from = 0;
                     while (from < size) {
@@ -147,49 +154,77 @@ public final class MultiSheetStreamingExcelExporter {
                     }
                     sheetProcessed += size;
                     processed += size;
-                    task.updateProgress(ExportProgress.percent(processed, grandTotal));
-                    log.info("多 sheet 导出进度, taskId={}, sheet={}, pageNo={}/{}, sheetProcessed={}, sheetTotal={}, processed={}, grandTotal={}, progress={}%",
+                    int percent = ExportProgress.percent(processed, grandTotal);
+                    if (percent != lastPercent) {
+                        taskRepository.updateProgress(taskId, percent);
+                        lastPercent = percent;
+                    }
+                    log.debug("多 sheet 导出进度, taskId={}, sheet={}, pageNo={}/{}, sheetProcessed={}, sheetTotal={}, processed={}, grandTotal={}, progress={}%",
                             taskId, sheet.sheetName(), pageNo, totalPages, sheetProcessed, sheetTotal,
-                            processed, grandTotal, task.snapshot().getProgressPercent());
+                            processed, grandTotal, percent);
                     // page 只在本轮循环里被引用，下一轮被新的一页替换。
                 }
-                if (totalPages > 0L && sheetProcessed == 0L) {
-                    // 总数大于 0 但一页都没查到：sheet 已经建了但还没 write，补一个空列表让表头写出来。
-                    workbook.write(Collections.emptyList());
-                }
-                if (sheetProcessed < sheetTotal) {
-                    log.warn("分页结果少于总数, taskId={}, sheet={}, sheetProcessed={}, sheetTotal={}",
-                            taskId, sheet.sheetName(), sheetProcessed, sheetTotal);
+                if (sheetProcessed != sheetTotal) {
+                    // count 之后数据变化会少/多导出：不能报成功，抛错走失败清理。
+                    throw new IllegalStateException("导出行数与总数不一致, sheet=" + sheet.sheetName()
+                            + ", processed=" + sheetProcessed + ", total=" + sheetTotal);
                 }
             }
             written = true;
         } catch (Exception ex) {
+            written = false;
             log.error("多 sheet 导出失败, taskId={}", taskId, ex);
-            task.fail(errorMessage(ex));
+            safeTryFail(taskId, errorCode(ex), errorMessage(ex));
+        } catch (Error err) {
+            written = false;
+            log.error("多 sheet 导出发生严重错误, taskId={}", taskId, err);
+            safeTryFail(taskId, "EXPORT_FAILED", err.getClass().getSimpleName());
+            throw err;
         } finally {
+            Throwable closeError = null;
             if (workbook != null) {
                 try {
                     workbook.close();
-                } catch (Exception closeEx) {
+                } catch (Throwable closeEx) {
                     written = false;
                     log.warn("关闭 Excel 失败, taskId={}", taskId, closeEx);
-                    task.fail(errorMessage(closeEx));
+                    safeTryFail(taskId, "EXPORT_FAILED",
+                            closeEx instanceof Exception ? errorMessage((Exception) closeEx)
+                                    : closeEx.getClass().getSimpleName());
+                    if (closeEx instanceof Error) {
+                        closeError = closeEx;
+                    }
                 }
+            }
+            if (!written && file != null) {
+                fileStorage.deleteQuietly(file);
+            }
+            if (closeError != null) {
+                throw (Error) closeError;
             }
         }
 
         if (written) {
             try {
                 String stored = fileStorage.complete(file);
-                task.succeed(stored);
-                log.info("多 sheet 导出完成, taskId={}, file={}", taskId, stored);
+                Long fileSize = null;
+                try {
+                    fileSize = java.nio.file.Files.size(file);
+                } catch (Exception sizeEx) {
+                    log.warn("读取导出文件大小失败, taskId={}", taskId, sizeEx);
+                }
+                String fileName = file.getFileName() == null ? null : file.getFileName().toString();
+                if (!taskRepository.trySucceed(taskId, stored, fileName, fileSize)) {
+                    log.warn("任务状态已变化，放弃标记成功并删除文件, taskId={}", taskId);
+                    fileStorage.deleteQuietly(file);
+                } else {
+                    log.info("多 sheet 导出完成, taskId={}, fileName={}", taskId, fileName);
+                }
             } catch (Exception ex) {
                 log.error("保存导出文件失败, taskId={}", taskId, ex);
-                task.fail(errorMessage(ex));
+                safeTryFail(taskId, "EXPORT_FAILED", errorMessage(ex));
                 fileStorage.deleteQuietly(file);
             }
-        } else if (file != null) {
-            fileStorage.deleteQuietly(file);
         }
     }
 
@@ -255,6 +290,16 @@ public final class MultiSheetStreamingExcelExporter {
         }
     }
 
+
+    /** 标记失败本身不能再抛错掩盖原始异常或跳过文件清理，失败只记日志。 */
+    private void safeTryFail(String taskId, String errorCode, String errorMessage) {
+        try {
+            taskRepository.tryFail(taskId, errorCode, errorMessage);
+        } catch (RuntimeException markEx) {
+            log.error("标记导出任务失败时出错, taskId={}", taskId, markEx);
+        }
+    }
+
     private static String buildFileName(String prefix, String code, String taskId) {
         String chosen = prefix;
         if (chosen == null || chosen.trim().isEmpty()) {
@@ -273,6 +318,14 @@ public final class MultiSheetStreamingExcelExporter {
     @SuppressWarnings({"unchecked", "rawtypes"})
     private static List<?> pageOf(ExportSheet<?, ?> sheet, Object query, int pageNo, int pageSize) {
         return ((ExportSheet) sheet).fetchPage(query, pageNo, pageSize);
+    }
+
+    private static String errorCode(Exception ex) {
+        String message = ex.getMessage() == null ? "" : ex.getMessage();
+        if (message.contains("行数与总数不一致")) {
+            return "EXPORT_ROW_COUNT_MISMATCH";
+        }
+        return "EXPORT_FAILED";
     }
 
     private static String errorMessage(Exception ex) {

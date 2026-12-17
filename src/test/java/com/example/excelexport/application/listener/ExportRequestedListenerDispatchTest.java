@@ -61,7 +61,7 @@ public class ExportRequestedListenerDispatchTest {
                 new MultiSheetStreamingExcelExporter(storage, multiWorkbook, tasks, 1_048_575),
                 new StatisticsReportExcelExporter(storage, singleWriter, tasks),
                 tasks,
-                10);
+                100);
 
         assertEquals(ExportTaskStatus.SUCCESS, run(listener, tasks, "single"));
         assertEquals(Collections.singletonList("single-sheet"), singleWriter.openedSheets);

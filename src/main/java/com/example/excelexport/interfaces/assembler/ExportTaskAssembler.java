@@ -1,8 +1,10 @@
 package com.example.excelexport.interfaces.assembler;
 
 import com.example.excelexport.domain.task.ExportTask;
+import com.example.excelexport.domain.task.ExportTaskStatus;
 import com.example.excelexport.interfaces.dto.ExportTaskResponse;
 
+import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 
 public final class ExportTaskAssembler {
@@ -14,14 +16,22 @@ public final class ExportTaskAssembler {
 
     public static ExportTaskResponse toResponse(ExportTask task) {
         ExportTask.Snapshot snapshot = task.snapshot();
-        String createdTime = snapshot.getCreatedTime() == null ? "" : snapshot.getCreatedTime().format(FORMATTER);
+        boolean success = snapshot.getStatus() == ExportTaskStatus.SUCCESS;
+        boolean failed = snapshot.getStatus() == ExportTaskStatus.FAILED;
         return new ExportTaskResponse(
                 snapshot.getTaskId(),
                 snapshot.getExportCode(),
                 snapshot.getStatus().name(),
                 snapshot.getProgressPercent(),
-                snapshot.getFilePath(),
-                snapshot.getErrorMessage(),
-                createdTime);
+                success ? snapshot.getFileName() : null,
+                success ? snapshot.getFileSize() : null,
+                failed ? snapshot.getErrorCode() : null,
+                format(snapshot.getCreatedTime()),
+                format(snapshot.getFinishedTime()),
+                null);
+    }
+
+    private static String format(LocalDateTime time) {
+        return time == null ? null : time.format(FORMATTER);
     }
 }

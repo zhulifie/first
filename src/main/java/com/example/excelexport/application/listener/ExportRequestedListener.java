@@ -8,7 +8,6 @@ import com.example.excelexport.domain.export.MultiSheetStreamingExcelExporter;
 import com.example.excelexport.domain.export.PagedExportHandler;
 import com.example.excelexport.domain.export.StatisticsReportExcelExporter;
 import com.example.excelexport.domain.export.StreamingExcelExporter;
-import com.example.excelexport.domain.task.ExportTask;
 import com.example.excelexport.domain.task.ExportTaskRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,8 +20,9 @@ import org.springframework.stereotype.Component;
  * 异步执行导出。必须由 Spring 代理调用，这样 {@link Async} 才会把方法丢进
  * {@code exportTaskExecutor}，而不是占用发布事件的请求线程。
  *
- * <p>这里用 {@link EventListener} 而不是事务事件监听：任务状态不在数据库事务里，
- * 没有事务时 {@code @TransactionalEventListener} 不会执行。
+ * <p>这里用 {@link EventListener} 而不是事务事件监听：提交不在数据库事务里，
+ * 没有事务时 {@code @TransactionalEventListener} 不会执行。任务本身已落库，
+ * 状态转换在仓储层用条件更新做 CAS，重复事件只有一个能抢占执行。
  *
  * <p>按导出编码所属的场景分发到对应的公共导出方法，三个方法各自有自己的分页循环：
  * <ul>
@@ -50,7 +50,11 @@ public class ExportRequestedListener {
                                    MultiSheetStreamingExcelExporter multiSheetStreamingExcelExporter,
                                    StatisticsReportExcelExporter statisticsReportExcelExporter,
                                    ExportTaskRepository taskRepository,
-                                   @Value("${export.page-size:20}") int pageSize) {
+                                   @Value("${export.page-size:1000}") int pageSize) {
+        if (pageSize < 100 || pageSize > 5000) {
+            throw new IllegalArgumentException(
+                    "export.page-size 必须在 100 到 5000 之间，当前值: " + pageSize);
+        }
         this.definitionRegistry = definitionRegistry;
         this.handlerRegistry = handlerRegistry;
         this.streamingExcelExporter = streamingExcelExporter;
@@ -89,11 +93,14 @@ public class ExportRequestedListener {
     }
 
     private void markFailed(String taskId, RuntimeException ex) {
-        ExportTask task = taskRepository.findById(taskId).orElse(null);
-        if (task == null) {
-            return;
-        }
+        // 只兜底还没开始执行的任务：RUNNING 说明已有执行者在跑（可能是重复事件的另一份），
+        // 由执行者自己收尾，这里不能把它改成 FAILED。兜底本身失败只记日志，不再往外抛。
         String message = ex.getMessage();
-        task.fail(message == null || message.trim().isEmpty() ? ex.getClass().getSimpleName() : message);
+        try {
+            taskRepository.tryFailFromQueued(taskId, "EXPORT_FAILED",
+                    message == null || message.trim().isEmpty() ? ex.getClass().getSimpleName() : message);
+        } catch (RuntimeException markEx) {
+            log.error("标记导出任务失败时出错, taskId={}", taskId, markEx);
+        }
     }
 }
